@@ -10,11 +10,44 @@
  4. (deploy) deploy the validated new versions in batch. Right before the deployment, make sure the
     deployed versions are not changed
 
-Usage: node batchUpdateProperties.js taskName find|check|new|deploy
-    taskName: the name of the task, which is a js file in the same directory
+Usage: node batchUpdateProperties.js task step [options], run without arguments for details.
 
 Consult the batchTask.template.js for the taskConfig format.
 */
+
+function displayUsage() {
+    console.log('Usage: node batchUpdateProperties.js task step [options]');
+    console.log('task: the path of the task file, see batchTask.template.js');
+    console.log('step:');
+    console.log('  find: find a candidate list of the currently deployed properties, save to a json DB file');
+    console.log('  check: load each of candidate property version in production to make sure if the condition is met');
+    console.log('  check-f: same as check, but re-check all the properties, forgetting the new versions');
+    console.log('  new: generate the new version locally, show diff, get approval to create or update on server, then validate');
+    console.log('  new-f: same as new, but re-validate all the new versions');
+    console.log('  deploy: deploy the validated new versions in batch. Right before the deployment, make sure the production versions are not changed');
+    console.log('  reset: delete the json DB file');
+    console.log('options:');
+    console.log('  -y: (new, new-f) create or update the new versions without asking');
+    console.log('  -staging: (deploy) deploy to staging instead of production');
+}
+
+const stepOptions = {
+    find: [], check: [], 'check-f': [], reset: [],
+    new: ['-y'], 'new-f': ['-y'],
+    deploy: ['-staging'],
+};
+const stepName = process.argv[3];
+const options = process.argv.slice(4);
+if (process.argv.length < 4 || stepOptions[stepName] == null) {
+    displayUsage();
+    process.exit(1);
+}
+const badOption = options.find(o => !stepOptions[stepName].includes(o));
+if (badOption) {
+    console.error(`Error: unknown option ${badOption} for step ${stepName}.`);
+    displayUsage();
+    process.exit(1);
+}
 
 const fs = require('fs');
 const { cdnpro } = require('../cdnpro-helper');
@@ -24,21 +57,16 @@ const { resolve } = require('path');
 const taskFileName = resolve(process.cwd(), process.argv[2]);
 const { taskConfig } = require(taskFileName);
 
-const stepName = process.argv[3];
 let dbName = taskConfig.dbName;
-let updateN = taskConfig.batchLimit || 9999; //number of properties to change.
+//number of properties to change, the deploy step relies on it being small, see deployProperties
+let updateN = taskConfig.batchLimit || 100;
 if (dbName == null) {
     console.error('Error: dbName is not defined in the taskConfig.');
     process.exit(1);
 }
-
-function displayUsage() {
-    console.log('Usage: node batchUpdateProperties.js task find|check|new|deploy');
-    console.log('task: the name of the task, which is a js file in the same directory');
-    console.log('find: find a candidate list of the currently deployed properties, save to a json DB file');
-    console.log('check: load each of candidate property version in production to make sure if the condition is met');
-    console.log('new: generate the new version locally, show diff, get approval to create on server, then validate');
-    console.log('deploy: deploy the validated new versions in batch. Right before the deployment, make sure the deployed versions are not changed');
+if (!(updateN > 0 && updateN <= 100)) {
+    console.error('Error: batchLimit in the taskConfig must be between 1 and 100.');
+    process.exit(1);
 }
 
 // a global semaphore to control the number of concurrent tasks
@@ -96,20 +124,16 @@ deploymentTaskId: deployment task ID, per target
 */
 async function main() {
     cdnpro.setServerInfo(cred.cdnPro);
-    const allYes = process.argv[4] === '-y';
-    const target = process.argv[4]?.startsWith('-st') ? 'staging' : 'production';
+    const allYes = options.includes('-y');
+    const target = options.includes('-staging') ? 'staging' : 'production';
     switch (stepName) {
-    case 'reset' : fs.unlinkSync(dbName); break;
+    case 'reset' : fs.rmSync(dbName, {force: true}); break;
     case 'find'  : await findProperties(); break;
     case 'check' : await checkProperties(2); break;
     case 'check-f' : await checkProperties(2, true); break; //force check
     case 'new'   : await newProperties(8, false, allYes); break;
     case 'new-f'   : await newProperties(8, true, allYes); break; //force new
     case 'deploy': await deployProperties(target); break;
-    default : console.error('Wrong step name.');
-        console.error('Usage: node batchUpdateProperties.js task find|check|new|deploy');
-        process.exit(1);
-        break;
     }
     process.exit(0);
 }
@@ -263,24 +287,36 @@ async function newProperties(concurrency, force, allYes = false) {
     console.outBuffer = []; //buffer the console output during the question
     for (let ind = 0; ind < properties.length; ind ++) {
         let p = properties[ind];
-        if ((p.newVerValidated != null && !force)|| p.condition === false || p.error) {
+        if (p.condition === false || p.error) {
             validated ++;
             continue;
         }
-        //found a property to be updated, generate the new version config
+        //found a matching property to be updated, generate the new version config
         const deepCopy = JSON.parse(JSON.stringify(p.prodVerConfig));
         const newVerConfig = taskConfig.createVersion(deepCopy);
         newVerConfig.description = `cloned from version ${p.prodVer} by ${taskConfig.operator}, ${taskConfig.comments}`;
         // deep compare the new version config with the saved new version config
         if (JSON.stringify(newVerConfig) !== JSON.stringify(p.newVerConfig)) {
+            if (p.deploymentTaskId?.production || p.deploymentTaskId?.staging) {
+                console.error(`Error: property ${p.id} new version ${p.newVer} has been deployed and frozen, can't be updated.`);
+                console.error('Please revert the createVersion function in the taskConfig.');
+                process.exit(1);
+            }
             p.newVerConfig = newVerConfig;
             p.validId = undefined; // invalidate any previous validation task
+            p.newVerValidated = undefined;
+            p.deploymentTaskId = {production:undefined, staging:undefined};
+            p.newVerDeployed = {production:undefined, staging:undefined};
             if (taskConfig.condition(newVerConfig)) {
                 console.error(`Error: new version of property ${p.id} version ${p.prodVer} still matches the condition!`);
                 console.error(newVerConfig);
                 console.error('Please refine the createVersion function in the taskConfig.');
                 process.exit(1);
             }
+        }
+        if (p.newVerValidated != null && !force) {
+            validated ++;
+            continue;
         }
         // display the diff between the production version and the new version
         const stringifyReplacer = function(key, value) {
@@ -341,7 +377,15 @@ async function newProperties(concurrency, force, allYes = false) {
             saveDB(`created new version ${p.newVer} for property ${p.id}, saving to ${dbName}`);
         } else if (p.validId == null) { // new version exists, but not validated yet
             // which means the createVersion function is changed, update the new version config
-            console.log(`updating property ${p.id} new version ${p.newVer} ...`);
+            const answer = allYes ? 'y' : await cdnpro.askQuestion(`Do you want to update new version ${p.newVer} of this property? (y/n):`);
+            if (console.outBuffer.length) {
+                console.log(console.outBuffer.join('\n'));
+                console.outBuffer = [];
+            }
+            if (answer != 'y') {
+                console.log(`property ${p.id} version ${p.prodVer} skipped.`);
+                continue;
+            }
             let ngOptions = cdnpro.buildAuth();
             ngOptions.path = `/cdn/properties/${p.id}/versions/${p.newVer}`;
             ngOptions.method = 'PUT';
@@ -350,8 +394,8 @@ async function newProperties(concurrency, force, allYes = false) {
             ngOptions.reqBody = JSON.stringify(p.newVerConfig);
             console.log(`updating property ${p.id} new version ${p.newVer} ...`);
             const {obj, ctx} = await cdnpro.callServer(ngOptions);
-            if (ctx.err) {
-                p.error = `failed to update the new version ${p.newVer} for ${p.id}.`;
+            if (ctx.err || ctx._res.statusCode != 204) {
+                p.error = `failed to update the new version ${p.newVer} for ${p.id}. `;
                 if (ctx.err) p.error += `error = ${ctx.err.message}`;
                 else p.error += `status=${ctx._res.statusCode}`;
                 console.error("Error:", p.error);
@@ -363,9 +407,6 @@ async function newProperties(concurrency, force, allYes = false) {
         }
         //validate the new version
         await sema.acquire();
-        p.newVerValidated = undefined;
-        p.deploymentTaskId = {production:undefined, staging:undefined};
-        p.newVerDeployed = {production:undefined, staging:undefined};
 
         if (force) p.validId = undefined;
         if (p.validId == null) { //not validated yet
@@ -426,8 +467,10 @@ async function checkValidationAsync(p) {
     ngOptions.headers['On-Behalf-Of']=`${p.cid}`;
     ngOptions.path = `/cdn/validations/${p.validId}`;
     const {obj, ctx} = await cdnpro.callServer(ngOptions);
-    if (ctx.error) {
-        p.error = `validation of property ${p.id} version ${p.newVer} timed out.`;
+    if (ctx.err || ctx._res.statusCode != 200) {
+        p.error = `failed to check validation ${p.validId} of property ${p.id} version ${p.newVer}. `;
+        if (ctx.err) p.error += `error = ${ctx.err.message}`;
+        else p.error += `status=${ctx._res.statusCode}`;
         console.error("Error:", p.error);
         console.error(obj);
         saveDB(`Aborted task, saving to ${dbName}`);
@@ -507,10 +550,11 @@ async function deployProperties(target = 'production') {
         }
         //double check no others deployed new versions in production
         console.log('Double checking production versions ...');
+        // the list is sorted by lastUpdateTime, and creating the new versions bumped it for every
+        // property in pList, so with pList limited to 100 they should all be in the latest 200
         const latestPropList = await cdnpro.listProperties({onBehalfOf:taskConfig.customerId,
             includeChildren:taskConfig.includeChildren, target:'production', limit:200});
         console.log('latestPropList.length:', latestPropList.properties.length);
-        // hopefully the returned properties covers the properties in pList
         for (let p of pList) {
             let x = latestPropList.properties.find(y=>y.id==p.id);
             if (x == null) {
@@ -519,7 +563,7 @@ async function deployProperties(target = 'production') {
                 // remove from the action list
                 //reqBody.actions = reqBody.actions.filter(a=>a.propertyId != p.id);
             } else if (x.productionVersion.version != p.prodVer && x.productionVersion.version != p.newVer) {
-                console.error(`Error: property ${p.id} has a new version ${x.productionVersion.version} in production, different from version ${p.prodVer} in the DB.`);
+                console.error(`Error: property ${p.id} has a new version ${x.productionVersion.version} in production, different from version ${p.prodVer} in the DB or new version ${p.newVer}.`);
                 process.exit(1);
             }
         }
@@ -572,8 +616,10 @@ async function checkDeploymentStatus({pList, target}) {
     ngOptions.path = `/cdn/deploymentTasks/${pList[0].deploymentTaskId[target]}`;
     ngOptions.headers['On-Behalf-Of']=`${pList[0].cid}`;
     const {obj, ctx} = await cdnpro.callServer(ngOptions);
-    if (ctx.error) {
-        console.error(`Error: checking deployment status of ${pList[0].deploymentTaskId[target]}: ${ctx.error.message}`);
+    if (ctx.err || ctx._res.statusCode != 200) {
+        console.error(`Error: checking deployment status of ${pList[0].deploymentTaskId[target]}: ` +
+            (ctx.err ? ctx.err.message : `status=${ctx._res.statusCode}`));
+        console.error(obj);
         process.exit(1);
     }
     if (obj.status === 'waiting' || obj.status === 'inprogress') {
