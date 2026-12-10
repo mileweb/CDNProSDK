@@ -32,6 +32,15 @@ if (dbName == null) {
     process.exit(1);
 }
 
+function displayUsage() {
+    console.log('Usage: node batchUpdateProperties.js task find|check|new|deploy');
+    console.log('task: the name of the task, which is a js file in the same directory');
+    console.log('find: find a candidate list of the currently deployed properties, save to a json DB file');
+    console.log('check: load each of candidate property version in production to make sure if the condition is met');
+    console.log('new: generate the new version locally, show diff, get approval to create on server, then validate');
+    console.log('deploy: deploy the validated new versions in batch. Right before the deployment, make sure the deployed versions are not changed');
+}
+
 // a global semaphore to control the number of concurrent tasks
 const sema = {
     cnt:0, max:3,
@@ -82,19 +91,21 @@ error: error message during the process
 newVerConfig: new property version
 validId: validation ID
 newVerValidated: true/false
-newVerDeployed: true/false
-deploymentTaskId:
+newVerDeployed: true/false, per target
+deploymentTaskId: deployment task ID, per target
 */
 async function main() {
     cdnpro.setServerInfo(cred.cdnPro);
+    const allYes = process.argv[4] === '-y';
+    const target = process.argv[4]?.startsWith('-st') ? 'staging' : 'production';
     switch (stepName) {
     case 'reset' : fs.unlinkSync(dbName); break;
     case 'find'  : await findProperties(); break;
     case 'check' : await checkProperties(2); break;
     case 'check-f' : await checkProperties(2, true); break; //force check
-    case 'new'   : await newProperties(2); break;
-    case 'new-f'   : await newProperties(2, true); break; //force new
-    case 'deploy': await deployProperties(); break;
+    case 'new'   : await newProperties(8, false, allYes); break;
+    case 'new-f'   : await newProperties(8, true, allYes); break; //force new
+    case 'deploy': await deployProperties(target); break;
     default : console.error('Wrong step name.');
         console.error('Usage: node batchUpdateProperties.js task find|check|new|deploy');
         process.exit(1);
@@ -208,15 +219,7 @@ async function checkProperties(concurrency, force) {
                     console.log(`property ${p.id} version ${p.prodVer} matched!`);
                     p.condition = true;
                     p.prodVerConfig = pv;
-                    const deepCopy = JSON.parse(JSON.stringify(pv));
-                    p.newVerConfig = taskConfig.createVersion(deepCopy);
-                    p.newVerConfig.description = `cloned from version ${p.prodVer} by ${taskConfig.operator}, ${taskConfig.comments}`;
-                    if (taskConfig.condition(p.newVerConfig)) {
-                        console.error(`Error: new version of property ${p.id} version ${p.prodVer} still matches the condition!`);
-                        console.error(p.newVerConfig);
-                        console.error('Please refine the createVersion function in the taskConfig.');
-                        process.exit(1);
-                    }
+                    p.newVerConfig = undefined;
                     matched ++;
                 } else {
                     console.log(`property ${p.id} version ${p.prodVer} did NOT match.`);
@@ -251,7 +254,7 @@ async function checkProperties(concurrency, force) {
 /*///////////////////////////// Create new version /////////////////////////////////
 populates fields: newVer, validId, newVerValidated, error
 */
-async function newProperties(concurrency, force) {
+async function newProperties(concurrency, force, allYes = false) {
     properties = JSON.parse(fs.readFileSync(dbName));
     console.log(`loaded ${properties.length} properties from ${dbName}`);
     //doNew({ind:0, cnt:0});
@@ -264,31 +267,41 @@ async function newProperties(concurrency, force) {
             validated ++;
             continue;
         }
-        //found a property to be updated
-        if (p.newVerConfig == null) { //sanity check
-            p.error = `new version is empty for property ${p.id}.`;
-            console.log(`Error: ${p.error}`);
-            continue;
+        //found a property to be updated, generate the new version config
+        const deepCopy = JSON.parse(JSON.stringify(p.prodVerConfig));
+        const newVerConfig = taskConfig.createVersion(deepCopy);
+        newVerConfig.description = `cloned from version ${p.prodVer} by ${taskConfig.operator}, ${taskConfig.comments}`;
+        // deep compare the new version config with the saved new version config
+        if (JSON.stringify(newVerConfig) !== JSON.stringify(p.newVerConfig)) {
+            p.newVerConfig = newVerConfig;
+            p.validId = undefined; // invalidate any previous validation task
+            if (taskConfig.condition(newVerConfig)) {
+                console.error(`Error: new version of property ${p.id} version ${p.prodVer} still matches the condition!`);
+                console.error(newVerConfig);
+                console.error('Please refine the createVersion function in the taskConfig.');
+                process.exit(1);
+            }
         }
-        //create new version
-        if (p.newVer == null) { //no new version yet
-            const stringifyReplacer = function(key, value) {
-                if ((key === 'edgeLogic'|| 
-                      key === 'loadBalancerLogic' ||
-                      key === 'format') && typeof value === 'string') {
-                    return value.split('\n'); //split the string into lines
-                } else {
-                    return value;
-                }
-            };
-            const str1 = JSON.stringify(p.prodVerConfig, stringifyReplacer, 2);
-            const str2 = JSON.stringify(p.newVerConfig, stringifyReplacer, 2);
-            //console.log(str1, str2);
-            const diff = cdnpro.diffLines(str1, str2);
-            console.log('---------------------');
-            console.log(`property ${p.id} version ${p.prodVer} diff:`);
-            console.log(diff);
-            const answer = await cdnpro.askQuestion('Do you want to create a new version for this property? (y/n):');
+        // display the diff between the production version and the new version
+        const stringifyReplacer = function(key, value) {
+            if ((key === 'edgeLogic'|| 
+                  key === 'loadBalancerLogic' ||
+                  key === 'format') && typeof value === 'string') {
+                return value.split('\n'); //split the string into lines
+            } else {
+                return value;
+            }
+        };
+        const str1 = JSON.stringify(p.prodVerConfig, stringifyReplacer, 2);
+        const str2 = JSON.stringify(p.newVerConfig, stringifyReplacer, 2);
+        //console.log(str1, str2);
+        const diff = cdnpro.diffLines(str1, str2);
+        console.log('---------------------');
+        console.log(`property ${p.id} version ${p.prodVer} diff:`);
+        console.log(diff);
+        if (p.newVer == null) { //no new version yet, create new version
+            // get approval to create new version
+            const answer = allYes ? 'y' : await cdnpro.askQuestion('Do you want to create a new version for this property? (y/n):');
             if (console.outBuffer.length) {
                 console.log(console.outBuffer.join('\n'));
                 console.outBuffer = [];
@@ -325,14 +338,34 @@ async function newProperties(concurrency, force) {
                 process.exit(1);
             }
             p.newVer = newVNum;
-            p.validId = undefined
             saveDB(`created new version ${p.newVer} for property ${p.id}, saving to ${dbName}`);
+        } else if (p.validId == null) { // new version exists, but not validated yet
+            // which means the createVersion function is changed, update the new version config
+            console.log(`updating property ${p.id} new version ${p.newVer} ...`);
+            let ngOptions = cdnpro.buildAuth();
+            ngOptions.path = `/cdn/properties/${p.id}/versions/${p.newVer}`;
+            ngOptions.method = 'PUT';
+            ngOptions.headers['On-Behalf-Of']=`${p.cid}`;
+            ngOptions.headers['Content-Type']='application/json; charset=UTF-8';
+            ngOptions.reqBody = JSON.stringify(p.newVerConfig);
+            console.log(`updating property ${p.id} new version ${p.newVer} ...`);
+            const {obj, ctx} = await cdnpro.callServer(ngOptions);
+            if (ctx.err) {
+                p.error = `failed to update the new version ${p.newVer} for ${p.id}.`;
+                if (ctx.err) p.error += `error = ${ctx.err.message}`;
+                else p.error += `status=${ctx._res.statusCode}`;
+                console.error("Error:", p.error);
+                console.error(obj);
+                console.log(`Aborted with ${cnt} new property versions.`);
+                process.exit(1);
+            }
+            saveDB(`updated new version ${p.newVer} for property ${p.id}, saving to ${dbName}`);
         }
         //validate the new version
         await sema.acquire();
         p.newVerValidated = undefined;
-        p.deploymentTaskId = undefined;
-        p.newVerDeployed = undefined;
+        p.deploymentTaskId = {production:undefined, staging:undefined};
+        p.newVerDeployed = {production:undefined, staging:undefined};
 
         if (force) p.validId = undefined;
         if (p.validId == null) { //not validated yet
@@ -347,16 +380,16 @@ async function newProperties(concurrency, force) {
                 propertyId:p.id,version:p.newVer});
             console.log(`validating property ${p.id} new version ${p.newVer} ...`);
             const {obj, ctx} = await cdnpro.callServer(ngOptions);
-            let newVNum = 0;
+            let newValidId = 0;
             if (!ctx.err && ctx._res.statusCode == 201) {
                 const loc = ctx._res.headers['location']||'';
                 const i = loc.indexOf('/validations/');
                 if (i > -1 && i+13<loc.length) {
-                    newVNum = loc.substr(i+13);
+                    newValidId = loc.substr(i+13);
                 }
             }
-            if (newVNum == 0) {
-                p.error = `failed to start validation for new version for ${p.id}`;
+            if (newValidId == 0) {
+                p.error = `failed to start validation for property ${p.id} new version ${p.newVer}`;
                 if (ctx.err) p.error += `error = ${ctx.err.message}`;
                 else p.error += `status=${ctx._res.statusCode}`;
                 console.error("Error:", p.error);
@@ -364,7 +397,7 @@ async function newProperties(concurrency, force) {
                 console.error(`Aborted with ${cnt} new property versions.`);
                 process.exit(1);
             }
-            p.validId = newVNum;
+            p.validId = newValidId;
             saveDB(`created validation id for property ${p.id} new version ${p.newVer}, saving to ${dbName}`);
             setTimeout(checkValidationAsync, 30000, p); //check the validation status after 30s,
                                                         //release the semaphore when done
@@ -374,7 +407,7 @@ async function newProperties(concurrency, force) {
         }
         cnt ++;
         if (cnt > updateN) break;
-    }
+    } // for (let ind = 0; ind < properties.length; ind ++)
     if (cnt > 0) {
         console.log(`Created ${cnt} new property versions. Waiting for validations ...`);
         await sema.allDone();
@@ -428,68 +461,78 @@ async function checkValidationAsync(p) {
 deploy properties for each customer in a batch no more than updateN
 populates fields: newVerDeployed, deploymentTaskId, error
 */
-async function deployProperties() {
+async function deployProperties(target = 'production') {
     properties = JSON.parse(fs.readFileSync(dbName));
     console.log(`loaded ${properties.length} properties from ${dbName}`);
     let cid = null;
     let cnt = 0;
-    let reqBody = {actions:[],target:'production'};
+    let reqBody = {actions:[],target};
     let pList = [];
+    let skipCnt = 0;
     for (let ind = 0; ind < properties.length; ind ++) {
         let p = properties[ind];
-        if (p.newVerValidated && p.newVerDeployed == null && !p.error &&
+        if (p.newVerValidated && p.newVerDeployed[target] == null && !p.error &&
             (cid === null || p.cid === cid)) {
+            cnt ++; if (cnt <= skipCnt) continue;
             cid = p.cid;
             reqBody.actions.push({action:'deploy_property', propertyId:p.id, version:p.newVer});
             pList.push(p);
-            cnt ++;
-            if (cnt == updateN) break;
+            if (cnt == skipCnt + updateN) break;
         }
     }
+    cnt = pList.length;
     if (cnt == 0) {
         console.log('no properties to be deployed.');
         return;
     }
     let newDNum = '';
     sema.config(1); //deploy one customer at a time
-    if (pList.some(p=>(!!p.deploymentTaskId))) { //if some properties are already being deployed
-        newDNum = pList[0].deploymentTaskId;
-        if (pList.some(p=>p.deploymentTaskId != newDNum)) {
+    if (pList.some(p=>(!!p.deploymentTaskId[target]))) { //if some properties are already being deployed
+        newDNum = pList[0].deploymentTaskId[target];
+        if (pList.some(p=>p.deploymentTaskId[target] != newDNum)) {
             console.error('Error: properties to be deployed have different deploymentTaskId.');
             process.exit(1);
         }
         console.log(`properties to be deployed have the same deploymentTaskId ${newDNum}.`);
         console.log('Checking deployment status ...');
         await sema.acquire();
-        checkDeploymentStatus(pList);
+        checkDeploymentStatus({pList, target});
     } else { //create a new deployment task
         reqBody.name = `deploy ${cnt} properties, ${taskConfig.comments}`;
-        console.log(`found ${cnt} properties of customer ${cid} to be deployed.`, reqBody);
+        console.log(`found ${cnt} properties of customer ${cid} to be deployed to ${target}.`, reqBody);
         let answer = await cdnpro.askQuestion('Do you want to deploy these properties? (y/n):');
         if (answer != 'y') {
             console.log('Aborted.');
             return;
         }
-        //double check no others deployed new versions
+        //double check no others deployed new versions in production
         console.log('Double checking production versions ...');
         const latestPropList = await cdnpro.listProperties({onBehalfOf:taskConfig.customerId,
-            includeChildren:taskConfig.includeChildren, target:'production', ids:pList.map(p=>p.id)});
+            includeChildren:taskConfig.includeChildren, target:'production', limit:200});
+        console.log('latestPropList.length:', latestPropList.properties.length);
+        // hopefully the returned properties covers the properties in pList
         for (let p of pList) {
             let x = latestPropList.properties.find(y=>y.id==p.id);
-            if (x.productionVersion.version != p.prodVer) {
+            if (x == null) {
+                console.error(`Error: property ${p.id} not found in production.`);
+                process.exit(1);
+                // remove from the action list
+                //reqBody.actions = reqBody.actions.filter(a=>a.propertyId != p.id);
+            } else if (x.productionVersion.version != p.prodVer && x.productionVersion.version != p.newVer) {
                 console.error(`Error: property ${p.id} has a new version ${x.productionVersion.version} in production, different from version ${p.prodVer} in the DB.`);
                 process.exit(1);
             }
         }
-        console.log('All properties are still at the same version in production.');
+        console.log('No propertie in the list has been changed by others in production.');
         //Create deployment task
         const ngOptions = cdnpro.buildAuth();
         ngOptions.method = 'POST';
         ngOptions.headers['On-Behalf-Of']=`${cid}`;
         ngOptions.headers['Content-Type']='application/json; charset=UTF-8';
+        ngOptions.headers['Check-Certificate']='no';
         ngOptions.path = `/cdn/deploymentTasks`;
         ngOptions.reqBody = JSON.stringify(reqBody);
-        console.log('deploying ...');
+        console.log(`deploying ${cnt} properties to ${target} ...`);
         const {obj, ctx} = await cdnpro.callServer(ngOptions);
         
         if (!ctx.err && ctx._res.statusCode == 201) {
@@ -500,7 +543,7 @@ async function deployProperties() {
             }
         }
         if (newDNum === '') {
-            console.error(`Error: failed to create deploymentTask for ${pList.length} properties.`);
+            console.error(`Error: failed to create deploymentTask for ${cnt} properties.`);
             if (ctx.err) console.error(`${ctx.err.message}`);
             else {
                 console.error(`status=${ctx._res.statusCode}`);
@@ -510,39 +553,39 @@ async function deployProperties() {
         }
         let dispList = [];
         for (let p of pList) {
-            p.deploymentTaskId = newDNum;
+            p.deploymentTaskId[target] = newDNum;
             dispList.push({id:p.id, ver:p.newVer, name:p.name});
         }
-        console.log(`Successfully created deploymentTasks/${newDNum} for:`);
+        console.log(`Successfully created deploymentTasks/${newDNum} to ${target} for:`);
         console.log(dispList);
-        saveDB(`Tried to deploy ${pList.length} properties, saving results to ${dbName}`);
+        saveDB(`Tried to deploy ${cnt} properties to ${target}, saving results to ${dbName}`);
         //check deployment status
         await sema.acquire();
         console.log('Checking deployment status ...');
-        setTimeout(checkDeploymentStatus, 25000, pList);
+        setTimeout(checkDeploymentStatus, 25000, {pList, target});
     }
     await sema.allDone();
 }
 
-async function checkDeploymentStatus(pList) {
+async function checkDeploymentStatus({pList, target}) {
     let ngOptions = cdnpro.buildAuth();
-    ngOptions.path = `/cdn/deploymentTasks/${pList[0].deploymentTaskId}`;
+    ngOptions.path = `/cdn/deploymentTasks/${pList[0].deploymentTaskId[target]}`;
     ngOptions.headers['On-Behalf-Of']=`${pList[0].cid}`;
     const {obj, ctx} = await cdnpro.callServer(ngOptions);
     if (ctx.error) {
-        console.error(`Error: checking deployment status of ${pList[0].deploymentTaskId}: ${ctx.error.message}`);
+        console.error(`Error: checking deployment status of ${pList[0].deploymentTaskId[target]}: ${ctx.error.message}`);
         process.exit(1);
     }
     if (obj.status === 'waiting' || obj.status === 'inprogress') {
-        console.log(`deployment task ${pList[0].deploymentTaskId} is in progress ...`);
-        setTimeout(checkDeploymentStatus, 10000, pList);
+        console.log(`deployment task ${pList[0].deploymentTaskId[target]} is in progress ...`);
+        setTimeout(checkDeploymentStatus, 10000, {pList, target});
     } else if (obj.status === 'succeeded') {
-        console.log(`deployment task ${pList[0].deploymentTaskId} succeeded!`);
-        pList.forEach(p => p.newVerDeployed = true);
-        saveDB(`Deployed ${pList.length} properties, saving to ${dbName}`);
+        console.log(`deployment task ${pList[0].deploymentTaskId[target]} succeeded!`);
+        pList.forEach(p => p.newVerDeployed[target] = true);
+        saveDB(`Deployed ${pList.length} properties to ${target}, saving to ${dbName}`);
         sema.release();
     } else {
-        console.error(`Error: deployment task ${pList[0].deploymentTaskId} failed!`);
+        console.error(`Error: deployment task ${pList[0].deploymentTaskId[target]} failed!`);
         console.error(obj);
         process.exit(1);
     }
