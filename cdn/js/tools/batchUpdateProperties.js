@@ -333,7 +333,7 @@ async function newProperties(concurrency, force, allYes = false) {
         //console.log(str1, str2);
         const diff = cdnpro.diffLines(str1, str2);
         console.log('---------------------');
-        console.log(`property ${p.id} version ${p.prodVer} diff:`);
+        console.log(`property ${p.id} ${p.name} version ${p.prodVer} diff:`);
         console.log(diff);
         if (p.newVer == null) { //no new version yet, create new version
             // get approval to create new version
